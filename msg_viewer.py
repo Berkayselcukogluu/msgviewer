@@ -21,13 +21,16 @@ except ImportError:
     print("Install dependencies with: pip install extract-msg PyQt6")
     sys.exit(1)
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent
+from PyQt6.QtCore import QByteArray, QSize, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QIcon, QPainter, QPixmap
+from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -51,13 +54,60 @@ PANEL_BG = "#21252e"
 SIDEBAR_BG = "#191c23"
 ACCENT = "#4f8ef7"
 ACCENT_HOVER = "#6ba3ff"
+ACCENT_PRESSED = "#3d7ae0"
 TEXT_PRIMARY = "#ffffff"
 TEXT_SECONDARY = "#8892a4"
 BORDER = "#2d3240"
+BORDER_SUBTLE = "rgba(255, 255, 255, 0.08)"
 SUCCESS = "#4caf7d"
+SUCCESS_PRESSED = "#3d9468"
 DANGER = "#e05c5c"
+DANGER_PRESSED = "#c24949"
 ITEM_HOVER = "#2a2f3d"
+ITEM_PRESSED = "#252a36"
 ITEM_SELECT = "#2e3650"
+
+LUCIDE_PATHS = {
+    "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    "folder": '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+    "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    "search": '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    "download": '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+    "file-output": '<path d="M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M2 15h10"/><path d="m9 18 3-3-3-3"/>',
+    "paperclip": '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+    "archive": '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
+    "folder-open": '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
+    "mail": '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
+}
+
+
+def make_lucide_icon(
+    name: str,
+    color: str = TEXT_PRIMARY,
+    disabled_color: str = TEXT_SECONDARY,
+    size: int = 16,
+) -> QIcon:
+    """Render a crisp Lucide-style SVG icon with consistent 1.75 stroke width."""
+    paths = LUCIDE_PATHS[name]
+    icon = QIcon()
+    for mode, stroke in ((QIcon.Mode.Normal, color), (QIcon.Mode.Disabled, disabled_color)):
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+            f'viewBox="0 0 24 24" fill="none" stroke="{stroke}" '
+            f'stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">'
+            f"{paths}</svg>"
+        )
+        renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+        scale = 2
+        pixmap = QPixmap(size * scale, size * scale)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+        pixmap.setDevicePixelRatio(scale)
+        icon.addPixmap(pixmap, mode)
+    return icon
+
 
 STYLESHEET = f"""
 QMainWindow, QWidget {{
@@ -69,7 +119,7 @@ QMainWindow, QWidget {{
 
 #sidebar {{
     background-color: {SIDEBAR_BG};
-    border-right: 1px solid {BORDER};
+    border-right: 1px solid {BORDER_SUBTLE};
 }}
 
 QListWidget {{
@@ -81,9 +131,9 @@ QListWidget {{
 
 QListWidget::item {{
     background-color: transparent;
-    border-radius: 6px;
-    padding: 10px 12px;
-    margin: 1px 4px;
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin: 2px 4px;
     color: {TEXT_PRIMARY};
 }}
 
@@ -100,10 +150,21 @@ QListWidget::item:selected {{
 QPushButton {{
     background-color: {PANEL_BG};
     color: {TEXT_PRIMARY};
-    border: 1px solid {BORDER};
-    border-radius: 6px;
-    padding: 6px 12px;
+    border: 1px solid {BORDER_SUBTLE};
+    border-radius: 8px;
+    padding: 0px 16px 0px 12px;
     font-weight: 500;
+    outline: none;
+}}
+
+QPushButton[btnSize="sm"] {{
+    padding: 0px 12px 0px 8px;
+    font-size: 12px;
+}}
+
+QPushButton[btnSize="md"] {{
+    padding: 0px 16px 0px 12px;
+    font-size: 13px;
 }}
 
 QPushButton:hover {{
@@ -111,20 +172,36 @@ QPushButton:hover {{
     border-color: {ACCENT};
 }}
 
+QPushButton:pressed {{
+    background-color: {ITEM_PRESSED};
+}}
+
+QPushButton:focus {{
+    border-color: {ACCENT};
+}}
+
 QPushButton:disabled {{
     color: {TEXT_SECONDARY};
-    border-color: {BORDER};
+    border-color: {BORDER_SUBTLE};
 }}
 
 QPushButton#primaryBtn {{
     background-color: {ACCENT};
     color: white;
-    border: none;
+    border: 1px solid transparent;
     font-weight: 600;
 }}
 
 QPushButton#primaryBtn:hover {{
     background-color: {ACCENT_HOVER};
+}}
+
+QPushButton#primaryBtn:pressed {{
+    background-color: {ACCENT_PRESSED};
+}}
+
+QPushButton#primaryBtn:focus {{
+    border-color: white;
 }}
 
 QPushButton#primaryBtn:disabled {{
@@ -143,6 +220,12 @@ QPushButton#dangerBtn:hover {{
     color: white;
 }}
 
+QPushButton#dangerBtn:pressed {{
+    background-color: {DANGER_PRESSED};
+    border-color: {DANGER_PRESSED};
+    color: white;
+}}
+
 QPushButton#successBtn {{
     background-color: transparent;
     color: {SUCCESS};
@@ -154,18 +237,28 @@ QPushButton#successBtn:hover {{
     color: white;
 }}
 
+QPushButton#successBtn:pressed {{
+    background-color: {SUCCESS_PRESSED};
+    border-color: {SUCCESS_PRESSED};
+    color: white;
+}}
+
 QPushButton#successBtn:disabled {{
     background-color: transparent;
     color: {TEXT_SECONDARY};
-    border-color: {BORDER};
+    border-color: {BORDER_SUBTLE};
 }}
 
 QLineEdit {{
     background-color: {PANEL_BG};
-    border: 1px solid {BORDER};
-    border-radius: 6px;
-    padding: 8px 12px;
+    border: 1px solid {BORDER_SUBTLE};
+    border-radius: 8px;
+    padding: 0px 12px 0px 8px;
     color: {TEXT_PRIMARY};
+}}
+
+QLineEdit:hover {{
+    border-color: {BORDER};
 }}
 
 QLineEdit:focus {{
@@ -173,18 +266,19 @@ QLineEdit:focus {{
 }}
 
 QTabWidget::pane {{
-    border: 1px solid {BORDER};
+    border: none;
+    border-top: 1px solid {BORDER_SUBTLE};
     background-color: {PANEL_BG};
 }}
 
 QTabBar::tab {{
     background-color: {DARK_BG};
     color: {TEXT_SECONDARY};
-    padding: 8px 20px;
-    border: 1px solid {BORDER};
+    padding: 8px 16px;
+    border: 1px solid {BORDER_SUBTLE};
     border-bottom: none;
-    margin-right: 2px;
-    border-radius: 6px 6px 0 0;
+    margin-right: 4px;
+    border-radius: 8px 8px 0 0;
 }}
 
 QTabBar::tab:selected {{
@@ -205,6 +299,13 @@ QTextBrowser {{
     padding: 16px 20px;
 }}
 
+QFrame#attCard {{
+    background-color: {DARK_BG};
+    border: 1px solid {BORDER_SUBTLE};
+    border-radius: 12px;
+    padding: 4px;
+}}
+
 QTreeWidget {{
     background-color: transparent;
     border: none;
@@ -212,8 +313,8 @@ QTreeWidget {{
 }}
 
 QTreeWidget::item {{
-    padding: 6px 8px;
-    border-radius: 4px;
+    padding: 8px 12px;
+    border-radius: 8px;
 }}
 
 QTreeWidget::item:hover {{
@@ -229,8 +330,8 @@ QTreeWidget QHeaderView::section {{
     background-color: {SIDEBAR_BG};
     color: {TEXT_SECONDARY};
     border: none;
-    border-bottom: 1px solid {BORDER};
-    padding: 8px;
+    border-bottom: 1px solid {BORDER_SUBTLE};
+    padding: 8px 12px;
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 1px;
@@ -239,31 +340,32 @@ QTreeWidget QHeaderView::section {{
 
 QProgressBar {{
     background-color: {PANEL_BG};
-    border: 1px solid {BORDER};
-    border-radius: 4px;
-    height: 6px;
+    border: none;
+    border-radius: 2px;
+    height: 4px;
 }}
 
 QProgressBar::chunk {{
     background-color: {ACCENT};
-    border-radius: 4px;
+    border-radius: 2px;
 }}
 
 QStatusBar {{
     background-color: {SIDEBAR_BG};
-    border-top: 1px solid {BORDER};
+    border-top: 1px solid {BORDER_SUBTLE};
     color: {TEXT_SECONDARY};
     font-size: 12px;
 }}
 
 QMenu {{
     background-color: {PANEL_BG};
-    border: 1px solid {BORDER};
+    border: 1px solid {BORDER_SUBTLE};
+    border-radius: 8px;
     padding: 4px;
 }}
 
 QMenu::item {{
-    padding: 6px 20px;
+    padding: 8px 16px;
     border-radius: 4px;
 }}
 
@@ -280,7 +382,7 @@ QScrollBar:vertical {{
 QScrollBar::handle:vertical {{
     background-color: {BORDER};
     border-radius: 4px;
-    min-height: 30px;
+    min-height: 32px;
 }}
 
 QScrollBar::handle:vertical:hover {{
@@ -784,27 +886,36 @@ class MSGViewer(QMainWindow):
         header = QWidget()
         header.setStyleSheet(f"background-color: {SIDEBAR_BG};")
         header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(12, 12, 12, 8)
+        header_layout.setContentsMargins(12, 16, 12, 12)
         header_layout.setSpacing(8)
 
         title_lbl = QLabel("MSG VIEWER")
-        title_lbl.setStyleSheet(f"color: {ACCENT}; font-size: 13px; font-weight: 700; letter-spacing: 3px;")
+        title_lbl.setStyleSheet(f"color: {ACCENT}; font-size: 12px; font-weight: 700; letter-spacing: 2px;")
         header_layout.addWidget(title_lbl)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(6)
-        self.btn_add_files = QPushButton("＋ Files")
-        self.btn_add_folder = QPushButton("📁 Folder")
-        self.btn_clear = QPushButton("✕ Clear")
+        btn_row.setSpacing(8)
+        self.btn_add_files = QPushButton("Files")
+        self.btn_add_files.setIcon(make_lucide_icon("plus", TEXT_PRIMARY, TEXT_SECONDARY, 14))
+        self.btn_add_folder = QPushButton("Folder")
+        self.btn_add_folder.setIcon(make_lucide_icon("folder", TEXT_PRIMARY, TEXT_SECONDARY, 14))
+        self.btn_clear = QPushButton("Clear")
         self.btn_clear.setObjectName("dangerBtn")
+        self.btn_clear.setIcon(make_lucide_icon("x", DANGER, TEXT_SECONDARY, 14))
         for btn in (self.btn_add_files, self.btn_add_folder, self.btn_clear):
+            btn.setProperty("btnSize", "sm")
             btn.setFixedHeight(32)
+            btn.setIconSize(QSize(14, 14))
             btn_row.addWidget(btn)
         header_layout.addLayout(btn_row)
 
         self.search_box = QLineEdit()
-        self.search_box.setPlaceholderText("🔍  Search messages...")
-        self.search_box.setFixedHeight(34)
+        self.search_box.setPlaceholderText("Search messages...")
+        self.search_box.addAction(
+            make_lucide_icon("search", TEXT_SECONDARY, TEXT_SECONDARY, 16),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self.search_box.setFixedHeight(36)
         header_layout.addWidget(self.search_box)
 
         sidebar_layout.addWidget(header)
@@ -834,32 +945,40 @@ class MSGViewer(QMainWindow):
         content_layout.setSpacing(0)
 
         toolbar = QWidget()
-        toolbar.setStyleSheet(f"background-color: {DARK_BG}; border-bottom: 1px solid {BORDER};")
+        toolbar.setStyleSheet(f"background-color: {DARK_BG}; border-bottom: 1px solid {BORDER_SUBTLE};")
         toolbar_layout = QHBoxLayout(toolbar)
         toolbar_layout.setContentsMargins(16, 8, 16, 8)
         toolbar_layout.setSpacing(8)
 
-        self.btn_save_msg = QPushButton("📥 Save .MSG")
-        self.btn_eml = QPushButton("💾 Export EML")
-        self.btn_save_atts = QPushButton("📎 Save Attachments")
-        self.btn_eml_all = QPushButton("📦 Export All EML")
-        self.btn_open_cache = QPushButton("📂 Cache Folder")
-
+        self.btn_save_msg = QPushButton("Save .MSG")
+        self.btn_save_msg.setIcon(make_lucide_icon("download", TEXT_PRIMARY, TEXT_SECONDARY, 16))
+        self.btn_eml = QPushButton("Export EML")
         self.btn_eml.setObjectName("successBtn")
+        self.btn_eml.setIcon(make_lucide_icon("file-output", SUCCESS, TEXT_SECONDARY, 16))
+        self.btn_save_atts = QPushButton("Save Attachments")
         self.btn_save_atts.setObjectName("primaryBtn")
+        self.btn_save_atts.setIcon(make_lucide_icon("paperclip", "white", TEXT_SECONDARY, 16))
+        self.btn_eml_all = QPushButton("Export All EML")
+        self.btn_eml_all.setIcon(make_lucide_icon("archive", TEXT_PRIMARY, TEXT_SECONDARY, 16))
+        self.btn_open_cache = QPushButton("Cache Folder")
+        self.btn_open_cache.setIcon(make_lucide_icon("folder-open", TEXT_PRIMARY, TEXT_SECONDARY, 16))
 
         for btn in (self.btn_save_msg, self.btn_eml, self.btn_save_atts, self.btn_eml_all):
-            btn.setFixedHeight(34)
+            btn.setProperty("btnSize", "md")
+            btn.setFixedHeight(36)
+            btn.setIconSize(QSize(16, 16))
             btn.setEnabled(False)
             toolbar_layout.addWidget(btn)
 
-        self.btn_open_cache.setFixedHeight(34)
+        self.btn_open_cache.setProperty("btnSize", "md")
+        self.btn_open_cache.setFixedHeight(36)
+        self.btn_open_cache.setIconSize(QSize(16, 16))
         toolbar_layout.addWidget(self.btn_open_cache)
 
         toolbar_layout.addStretch()
 
         self.info_lbl = QLabel("")
-        self.info_lbl.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
+        self.info_lbl.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
         toolbar_layout.addWidget(self.info_lbl)
 
         content_layout.addWidget(toolbar)
@@ -867,6 +986,7 @@ class MSGViewer(QMainWindow):
         # Tabs (Content + Attachments only)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
+        self.tabs.setIconSize(QSize(16, 16))
         content_layout.addWidget(self.tabs)
 
         # Tab 1: Content (General Information + Message Body)
@@ -876,20 +996,22 @@ class MSGViewer(QMainWindow):
         content_tab_layout.setSpacing(0)
 
         self.info_panel = QWidget()
-        self.info_panel.setStyleSheet(f"background-color: {DARK_BG}; border-bottom: 1px solid {BORDER};")
+        self.info_panel.setStyleSheet(f"background-color: {DARK_BG}; border-bottom: 1px solid {BORDER_SUBTLE};")
         info_panel_layout = QVBoxLayout(self.info_panel)
-        info_panel_layout.setContentsMargins(20, 14, 20, 14)
+        info_panel_layout.setContentsMargins(20, 16, 20, 16)
         info_panel_layout.setSpacing(8)
 
         self.lbl_subject = QLabel("")
-        self.lbl_subject.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 16px; font-weight: 600;")
+        self.lbl_subject.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: 16px; font-weight: 600; letter-spacing: -0.3px;"
+        )
         self.lbl_subject.setWordWrap(True)
         self.lbl_subject.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         info_panel_layout.addWidget(self.lbl_subject)
 
         self.meta_form = QFormLayout()
         self.meta_form.setContentsMargins(0, 0, 0, 0)
-        self.meta_form.setHorizontalSpacing(14)
+        self.meta_form.setHorizontalSpacing(16)
         self.meta_form.setVerticalSpacing(4)
         self.meta_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
 
@@ -920,38 +1042,78 @@ class MSGViewer(QMainWindow):
         self.body_browser.setOpenExternalLinks(True)
         content_tab_layout.addWidget(self.body_browser, stretch=1)
 
-        self.tabs.addTab(content_tab, "📧 Content")
+        self.tabs.addTab(
+            content_tab,
+            make_lucide_icon("mail", TEXT_PRIMARY, TEXT_SECONDARY, 16),
+            "Content",
+        )
 
         # Tab 2: Attachments
         att_widget = QWidget()
         att_layout = QVBoxLayout(att_widget)
         att_layout.setContentsMargins(16, 16, 16, 16)
+        att_layout.setSpacing(12)
+
+        att_card = QFrame()
+        att_card.setObjectName("attCard")
+        att_card_layout = QVBoxLayout(att_card)
+        att_card_layout.setContentsMargins(0, 0, 0, 0)
+        att_card_layout.setSpacing(0)
 
         self.att_tree = QTreeWidget()
         self.att_tree.setHeaderLabels(["FILE NAME", "SIZE"])
-        self.att_tree.setColumnWidth(0, 440)
+        self.att_tree.headerItem().setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.att_tree.header().setStretchLastSection(False)
+        self.att_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.att_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.att_tree.setRootIsDecorated(False)
-        att_layout.addWidget(self.att_tree)
+        att_card_layout.addWidget(self.att_tree)
+        att_layout.addWidget(att_card)
 
         self.btn_save_sel = QPushButton("Save Selected Attachment")
         self.btn_save_sel.setObjectName("primaryBtn")
+        self.btn_save_sel.setProperty("btnSize", "md")
+        self.btn_save_sel.setIcon(make_lucide_icon("download", "white", TEXT_SECONDARY, 16))
+        self.btn_save_sel.setIconSize(QSize(16, 16))
         self.btn_save_sel.setFixedHeight(36)
         self.btn_save_sel.setEnabled(False)
         att_layout.addWidget(self.btn_save_sel)
 
-        self.tabs.addTab(att_widget, "📎 Attachments (0)")
+        self.tabs.addTab(
+            att_widget,
+            make_lucide_icon("paperclip", TEXT_PRIMARY, TEXT_SECONDARY, 16),
+            "Attachments (0)",
+        )
 
         # Welcome view
         self.welcome = QWidget()
         welcome_layout = QVBoxLayout(self.welcome)
         welcome_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        w_icon = QLabel("📨")
-        w_icon.setStyleSheet("font-size: 56px;")
-        w_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        w_text = QLabel("Click '+ Files' or drag and drop .msg files here\nOpened messages are automatically cached for offline access")
-        w_text.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 14px;")
+        welcome_layout.setSpacing(12)
+
+        w_badge = QLabel()
+        w_badge.setFixedSize(64, 64)
+        w_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        w_badge.setStyleSheet(
+            f"background-color: {DARK_BG}; border: 1px solid {BORDER_SUBTLE}; border-radius: 16px;"
+        )
+        w_badge.setPixmap(make_lucide_icon("mail", ACCENT, TEXT_SECONDARY, 28).pixmap(28, 28))
+
+        w_title = QLabel("No message selected")
+        w_title.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: 16px; font-weight: 600; letter-spacing: -0.3px;"
+        )
+        w_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        w_text = QLabel(
+            "Click '+ Files' or drag and drop .msg files here.\n"
+            "Opened messages are automatically cached for offline access."
+        )
+        w_text.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 13px;")
         w_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        welcome_layout.addWidget(w_icon)
+
+        welcome_layout.addWidget(w_badge, alignment=Qt.AlignmentFlag.AlignCenter)
+        welcome_layout.addWidget(w_title)
         welcome_layout.addWidget(w_text)
         content_layout.addWidget(self.welcome)
 
@@ -1262,9 +1424,10 @@ class MSGViewer(QMainWindow):
             )
 
         self.att_tree.clear()
-        self.tabs.setTabText(1, f"📎 Attachments ({len(atts)})")
+        self.tabs.setTabText(1, f"Attachments ({len(atts)})")
         for att_idx, att in enumerate(atts):
             tree_item = QTreeWidgetItem([att["name"], format_size(att["size"])])
+            tree_item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             tree_item.setData(0, Qt.ItemDataRole.UserRole, att_idx)
             self.att_tree.addTopLevelItem(tree_item)
 
