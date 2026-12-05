@@ -23,7 +23,7 @@ python msg_viewer.py
 
 ## Screenshots
 <img width="1270" height="751" alt="image" src="https://github.com/user-attachments/assets/812b88c0-4b1a-492f-bcac-cdd24b3bb918" />
-<img width="1270" height="766" alt="Ekran görüntüsü 2026-12-06 003845" src="https://github.com/user-attachments/assets/3648f8bf-4ae6-4d06-b69d-828d56a69bee" />
+<img width="1270" height="766" alt="Ekran görüntüsü 2026-12-06 003845" src="https://github.com/user-attachments/assets/0b702383-e35b-448f-9ed4-8975906ccfe2" />
 
 ## Usage and Features
 
