@@ -2,20 +2,16 @@
 MSG Viewer - Local offline viewer and converter for Outlook .msg files.
 """
 
-import base64
-import hashlib
 import html as html_lib
-import json
+import logging
 import os
+from pathlib import Path
 import re
 import shutil
 import sys
-import threading
-from datetime import datetime
-from pathlib import Path
 
 try:
-    import extract_msg
+    import extract_msg  # noqa: F401 - ensure dependency is installed before GUI startup
 except ImportError:
     print("Error: Missing 'extract-msg' package.")
     print("Install dependencies with: pip install extract-msg PyQt6")
@@ -48,6 +44,10 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from core import MessageCache, adapt_html_for_dark_mode, format_size, msg_to_eml, parse_msg
+
+logger = logging.getLogger(__name__)
 
 DARK_BG = "#1a1d23"
 PANEL_BG = "#21252e"
@@ -404,384 +404,6 @@ QScrollBar::handle:horizontal {{
 }}
 """
 
-SYSTEM_DARK_COLORS = {
-    "windowtext",
-    "buttontext",
-    "captiontext",
-    "infotext",
-    "menutext",
-    "threaddarkshadow",
-    "initial",
-    "inherit",
-    "currentcolor",
-}
-
-
-class MessageCache:
-    """Persists opened .msg files locally so they remain accessible even if originals are deleted."""
-
-    def __init__(self, cache_root: Path | None = None):
-        if cache_root is not None:
-            self.root = Path(cache_root)
-        else:
-            base_dir = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".msg_viewer"))
-            self.root = base_dir / "MSGViewer" / "cache"
-        self.files_dir = self.root / "files"
-        self.index_path = self.root / "index.json"
-        self._lock = threading.Lock()
-        self.files_dir.mkdir(parents=True, exist_ok=True)
-
-    def _read_index(self) -> dict:
-        if not self.index_path.exists():
-            return {}
-        try:
-            with open(self.index_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
-
-    def _write_index(self, index: dict):
-        tmp_path = self.index_path.with_suffix(".tmp")
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(index, f, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, self.index_path)
-
-    @staticmethod
-    def compute_hash(filepath: str) -> str:
-        hasher = hashlib.sha256()
-        with open(filepath, "rb") as f:
-            for chunk in iter(lambda: f.read(65536), b""):
-                hasher.update(chunk)
-        return hasher.hexdigest()
-
-    def store(self, filepath: str) -> dict:
-        abs_path = os.path.abspath(filepath)
-        file_hash = self.compute_hash(abs_path)
-        cached_file = self.files_dir / f"{file_hash}.msg"
-
-        with self._lock:
-            if not cached_file.exists():
-                shutil.copy2(abs_path, cached_file)
-
-            index = self._read_index()
-            existing = index.get(file_hash, {})
-            entry = {
-                "hash": file_hash,
-                "filename": os.path.basename(abs_path),
-                "original_path": abs_path,
-                "cached_path": str(cached_file),
-                "cached_at": existing.get("cached_at") or datetime.now().strftime("%Y-%m-%d %H:%M"),
-            }
-            index[file_hash] = entry
-            self._write_index(index)
-            return entry
-
-    def list_entries(self) -> list[dict]:
-        with self._lock:
-            index = self._read_index()
-            valid_entries = []
-            dirty = False
-            for file_hash, entry in list(index.items()):
-                cached_path = entry.get("cached_path") or str(self.files_dir / f"{file_hash}.msg")
-                if os.path.exists(cached_path):
-                    entry["hash"] = file_hash
-                    entry["cached_path"] = cached_path
-                    valid_entries.append(entry)
-                else:
-                    index.pop(file_hash, None)
-                    dirty = True
-            if dirty:
-                self._write_index(index)
-            return valid_entries
-
-    def remove(self, file_hash: str):
-        with self._lock:
-            index = self._read_index()
-            entry = index.pop(file_hash, None)
-            self._write_index(index)
-            cached_file = Path(entry["cached_path"]) if entry and entry.get("cached_path") else (self.files_dir / f"{file_hash}.msg")
-            if cached_file.exists():
-                try:
-                    cached_file.unlink()
-                except OSError:
-                    pass
-
-    def clear(self):
-        with self._lock:
-            for f in self.files_dir.glob("*.msg"):
-                try:
-                    f.unlink()
-                except OSError:
-                    pass
-            if self.index_path.exists():
-                try:
-                    self.index_path.unlink()
-                except OSError:
-                    pass
-
-
-def _decode_bytes(data: bytes) -> str:
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return data.decode("utf-16", errors="replace")
-    if data.startswith(b"\xef\xbb\xbf"):
-        return data.decode("utf-8-sig", errors="replace")
-
-    meta_charset = None
-    match = re.search(rb'charset\s*=\s*["\']?([a-zA-Z0-9._-]+)', data[:2048], flags=re.IGNORECASE)
-    if match:
-        meta_charset = match.group(1).decode("ascii", errors="ignore")
-
-    for enc in ("utf-8", meta_charset, "cp1254", "cp1252"):
-        if not enc:
-            continue
-        try:
-            return data.decode(enc)
-        except (UnicodeDecodeError, LookupError):
-            continue
-    return data.decode("utf-8", errors="replace")
-
-
-def _parse_css_rgb(raw_color: str) -> tuple[int, int, int] | None:
-    val = re.sub(r"!important", "", raw_color, flags=re.IGNORECASE).strip().lower()
-    if not val or val in ("transparent", "none"):
-        return None
-    if val in SYSTEM_DARK_COLORS:
-        return (0, 0, 0)
-
-    rgb_match = re.match(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})", val)
-    if rgb_match:
-        return (
-            min(255, int(rgb_match.group(1))),
-            min(255, int(rgb_match.group(2))),
-            min(255, int(rgb_match.group(3))),
-        )
-
-    qcolor = QColor(val)
-    if qcolor.isValid():
-        return (qcolor.red(), qcolor.green(), qcolor.blue())
-    return None
-
-
-def _ensure_light_text_color(match: re.Match) -> str:
-    raw_value = match.group(1)
-    rgb = _parse_css_rgb(raw_value)
-    if rgb is None:
-        return "color: #ffffff"
-    luminance = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
-    if luminance < 0.62:
-        return "color: #ffffff"
-    return match.group(0)
-
-
-def adapt_html_for_dark_mode(raw_html: str) -> str:
-    """Normalizes dark/black fonts and light table backgrounds in MSG HTML for dark UI readability."""
-    html = re.sub(r"<xml[^>]*>.*?</xml>", "", raw_html, flags=re.DOTALL | re.IGNORECASE)
-
-    # Strip legacy HTML color/background attributes on layout and text elements
-    html = re.sub(
-        r"<(?:body|table|tr|td|th|div|p|span)\b[^>]*>",
-        lambda m: re.sub(
-            r"""\s+\b(?:bgcolor|text|link|vlink|alink)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
-            "",
-            m.group(0),
-            flags=re.IGNORECASE,
-        ),
-        html,
-        flags=re.IGNORECASE,
-    )
-    html = re.sub(
-        r"(<font\b[^>]*?)\bcolor\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)",
-        r'\1color="#ffffff"',
-        html,
-        flags=re.IGNORECASE,
-    )
-
-    def _transform_css(css_text: str) -> str:
-        css_text = re.sub(
-            r"(?<![-\w])background(?:-color)?\s*:\s*[^;}\"']+",
-            "background-color: transparent",
-            css_text,
-            flags=re.IGNORECASE,
-        )
-        css_text = re.sub(
-            r"(?<![-\w])color\s*:\s*([^;}\"']+)",
-            _ensure_light_text_color,
-            css_text,
-            flags=re.IGNORECASE,
-        )
-        return css_text
-
-    html = re.sub(
-        r"(<style[^>]*>)(.*?)(</style>)",
-        lambda m: m.group(1) + _transform_css(m.group(2)) + m.group(3),
-        html,
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-    html = re.sub(
-        r'(\bstyle\s*=\s*)(["\'])(.*?)\2',
-        lambda m: m.group(1) + m.group(2) + _transform_css(m.group(3)) + m.group(2),
-        html,
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-
-    dark_override_css = (
-        f"<style>"
-        f"body, table, tr, td, th, div, p, span, li, ul, ol, font {{"
-        f" background-color: transparent; color: {TEXT_PRIMARY};"
-        f" font-family: 'Segoe UI', sans-serif; font-size: 13px; }}"
-        f"a, a:link, a:visited, span.MsoHyperlink, span.MsoHyperlinkFollowed {{"
-        f" color: {ACCENT_HOVER}; }}"
-        f"</style>"
-    )
-
-    if re.search(r"</head>", html, flags=re.IGNORECASE):
-        html = re.sub(r"</head>", dark_override_css + "</head>", html, count=1, flags=re.IGNORECASE)
-    else:
-        html = dark_override_css + html
-
-    return html
-
-
-def parse_msg(source_path: str, cache_entry: dict | None = None) -> dict:
-    """Parses an Outlook .msg file and returns its structured representation."""
-    original_path = cache_entry["original_path"] if cache_entry else source_path
-    filename = cache_entry["filename"] if cache_entry else os.path.basename(source_path)
-    cached_path = cache_entry["cached_path"] if cache_entry else source_path
-    file_hash = cache_entry["hash"] if cache_entry else ""
-
-    try:
-        with extract_msg.openMsg(cached_path) as msg:
-            body_html = getattr(msg, "htmlBody", None)
-            body_plain = getattr(msg, "body", None) or ""
-
-            if isinstance(body_html, bytes):
-                body_html = _decode_bytes(body_html)
-            if isinstance(body_plain, bytes):
-                body_plain = _decode_bytes(body_plain)
-
-            recipients = []
-            try:
-                for r in msg.recipients or []:
-                    name = getattr(r, "name", "") or ""
-                    addr = getattr(r, "email", "") or ""
-                    recipients.append(f"{name} <{addr}>".strip(" <>") if name else addr)
-            except Exception:
-                pass
-
-            to_str = getattr(msg, "to", "") or ", ".join(recipients)
-            cc_str = getattr(msg, "cc", "") or ""
-            bcc_str = getattr(msg, "bcc", "") or ""
-
-            attachments = []
-            try:
-                for att in msg.attachments or []:
-                    name = getattr(att, "longFilename", None) or getattr(att, "shortFilename", None) or "attachment"
-                    data = getattr(att, "data", None) or b""
-                    if isinstance(data, str):
-                        data = data.encode("utf-8")
-                    attachments.append({"name": name, "data": data, "size": len(data)})
-            except Exception:
-                pass
-
-            date_val = getattr(msg, "date", None)
-            date_str = ""
-            if date_val:
-                try:
-                    date_str = date_val.strftime("%Y-%m-%d %H:%M") if hasattr(date_val, "strftime") else str(date_val)
-                except Exception:
-                    date_str = str(date_val)
-
-            return {
-                "hash": file_hash,
-                "filepath": original_path,
-                "cached_path": cached_path,
-                "filename": filename,
-                "subject": getattr(msg, "subject", "") or "(No Subject)",
-                "sender": getattr(msg, "sender", "") or "",
-                "to": to_str or "",
-                "cc": cc_str,
-                "bcc": bcc_str,
-                "date": date_str,
-                "body_html": body_html,
-                "body_plain": body_plain,
-                "attachments": attachments,
-                "error": None,
-            }
-    except Exception as exc:
-        return {
-            "hash": file_hash,
-            "filepath": original_path,
-            "cached_path": cached_path,
-            "filename": filename,
-            "subject": filename,
-            "sender": "",
-            "to": "",
-            "cc": "",
-            "bcc": "",
-            "date": "",
-            "body_html": None,
-            "body_plain": "",
-            "attachments": [],
-            "error": str(exc),
-        }
-
-
-def msg_to_eml(msg_data: dict) -> str:
-    """Converts parsed MSG dictionary into an RFC 5322 EML string."""
-    lines = [
-        f"From: {msg_data['sender']}",
-        f"To: {msg_data['to']}",
-    ]
-    if msg_data["cc"]:
-        lines.append(f"Cc: {msg_data['cc']}")
-    lines.extend([
-        f"Subject: {msg_data['subject']}",
-        f"Date: {msg_data['date']}",
-        "MIME-Version: 1.0",
-    ])
-
-    atts = msg_data["attachments"]
-    boundary = f"----=_Part_{hashlib.md5(msg_data['subject'].encode('utf-8', errors='replace')).hexdigest()}"
-
-    if atts:
-        lines.append(f'Content-Type: multipart/mixed; boundary="{boundary}"')
-        lines.append("")
-        lines.append(f"--{boundary}")
-
-    if msg_data["body_html"]:
-        lines.append('Content-Type: text/html; charset="utf-8"')
-        lines.append("Content-Transfer-Encoding: 8bit")
-        lines.append("")
-        lines.append(msg_data["body_html"])
-    else:
-        lines.append('Content-Type: text/plain; charset="utf-8"')
-        lines.append("Content-Transfer-Encoding: 8bit")
-        lines.append("")
-        lines.append(msg_data["body_plain"])
-
-    if atts:
-        for att in atts:
-            lines.append(f"--{boundary}")
-            lines.append(f'Content-Type: application/octet-stream; name="{att["name"]}"')
-            lines.append(f'Content-Disposition: attachment; filename="{att["name"]}"')
-            lines.append("Content-Transfer-Encoding: base64")
-            lines.append("")
-            if att["data"]:
-                lines.append(base64.b64encode(att["data"]).decode("ascii"))
-        lines.append(f"--{boundary}--")
-
-    return "\n".join(lines)
-
-
-def format_size(size_bytes: int) -> str:
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    if size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f} KB"
-    return f"{size_bytes / (1024 * 1024):.1f} MB"
-
-
 class LoadThread(QThread):
     progress = pyqtSignal(int, int)
     loaded = pyqtSignal(dict)
@@ -796,6 +418,8 @@ class LoadThread(QThread):
     def run(self):
         total = len(self.items)
         for idx, item in enumerate(self.items, 1):
+            if self.isInterruptionRequested():
+                break
             if self.from_cache:
                 data = parse_msg(item["cached_path"], cache_entry=item)
             else:
@@ -803,6 +427,7 @@ class LoadThread(QThread):
                     entry = self.cache.store(item)
                     data = parse_msg(item, cache_entry=entry)
                 except Exception as exc:
+                    logger.warning("Failed to cache/load %s: %s", item, exc)
                     data = {
                         "hash": "",
                         "filepath": item,
@@ -859,6 +484,7 @@ class MSGViewer(QMainWindow):
         self.messages: list[dict] = []
         self.current: dict | None = None
         self._pending_files = initial_files or []
+        self._pending_batches: list[tuple[list, bool]] = []
         self._thread: LoadThread | None = None
 
         self.setWindowTitle("MSG Viewer")
@@ -1190,8 +816,8 @@ class MSGViewer(QMainWindow):
                 self.status.showMessage("No .msg files found in the selected folder.")
 
     def _load_paths(self, paths: list[str]):
-        existing_hashes = {m["hash"] for m in self.messages if m.get("hash")}
         existing_paths = {os.path.abspath(m["filepath"]) for m in self.messages}
+        seen_batch: set[str] = set()
         new_paths = []
         first_existing_idx = None
 
@@ -1205,18 +831,9 @@ class MSGViewer(QMainWindow):
                     first_existing_idx,
                 )
                 continue
-            try:
-                file_hash = MessageCache.compute_hash(abs_path)
-            except OSError:
-                file_hash = ""
-            if file_hash and file_hash in existing_hashes:
-                first_existing_idx = next(
-                    (i for i, m in enumerate(self.messages) if m.get("hash") == file_hash),
-                    first_existing_idx,
-                )
+            if abs_path in seen_batch:
                 continue
-            if file_hash:
-                existing_hashes.add(file_hash)
+            seen_batch.add(abs_path)
             new_paths.append(abs_path)
 
         if not new_paths:
@@ -1228,6 +845,11 @@ class MSGViewer(QMainWindow):
         self._start_loader(new_paths, from_cache=False)
 
     def _start_loader(self, items: list, from_cache: bool):
+        if self._thread is not None and self._thread.isRunning():
+            self._pending_batches.append((items, from_cache))
+            self.status.showMessage(f"Queued {len(items)} file(s) for loading...")
+            return
+
         self.progress_bar.setMaximum(len(items))
         self.progress_bar.setValue(0)
         self.progress_bar.show()
@@ -1257,6 +879,12 @@ class MSGViewer(QMainWindow):
         self._update_stats()
 
     def _on_load_done(self):
+        if self._pending_batches:
+            next_items, next_from_cache = self._pending_batches.pop(0)
+            self._thread = None
+            self._start_loader(next_items, from_cache=next_from_cache)
+            return
+
         self.progress_bar.hide()
         self.btn_add_files.setEnabled(True)
         self.btn_add_folder.setEnabled(True)
@@ -1272,6 +900,12 @@ class MSGViewer(QMainWindow):
 
         if count > 0 and self.msg_list.currentRow() < 0:
             self.msg_list.setCurrentRow(count - 1)
+
+    def closeEvent(self, event):
+        if self._thread is not None and self._thread.isRunning():
+            self._thread.requestInterruption()
+            self._thread.wait(3000)
+        super().closeEvent(event)
 
     def _select_message_by_index(self, msg_index: int):
         for row in range(self.msg_list.count()):
@@ -1476,6 +1110,7 @@ class MSGViewer(QMainWindow):
         if not folder:
             return
         success = 0
+        failed = 0
         for msg in self.messages:
             try:
                 safe_name = re.sub(r'[<>:"/\\|?*]', "_", msg["filename"])
@@ -1486,11 +1121,13 @@ class MSGViewer(QMainWindow):
                 with open(out, "w", encoding="utf-8") as f:
                     f.write(msg_to_eml(msg))
                 success += 1
-            except Exception:
-                pass
-        QMessageBox.information(
-            self, "Export Complete", f"Converted {success} of {len(self.messages)} file(s) to EML."
-        )
+            except Exception as exc:
+                failed += 1
+                logger.warning("Failed to export %s to EML: %s", msg.get("filename"), exc)
+        summary = f"Converted {success} of {len(self.messages)} file(s) to EML."
+        if failed:
+            summary += f" ({failed} failed — see logs for details.)"
+        QMessageBox.information(self, "Export Complete", summary)
         self.status.showMessage(f"Batch export finished: {folder}")
 
     def _save_attachments(self, msg: dict | None):
@@ -1500,6 +1137,7 @@ class MSGViewer(QMainWindow):
         if not folder:
             return
         saved = 0
+        failed = 0
         for att in msg["attachments"]:
             try:
                 safe_name = re.sub(r'[<>:"/\\|?*]', "_", att["name"])
@@ -1507,9 +1145,13 @@ class MSGViewer(QMainWindow):
                 with open(out, "wb") as f:
                     f.write(att["data"])
                 saved += 1
-            except Exception:
-                pass
-        self.status.showMessage(f"Saved {saved} attachment(s) to {folder}")
+            except Exception as exc:
+                failed += 1
+                logger.warning("Failed to save attachment %s: %s", att.get("name"), exc)
+        if failed:
+            self.status.showMessage(f"Saved {saved} attachment(s) to {folder} ({failed} failed).")
+        else:
+            self.status.showMessage(f"Saved {saved} attachment(s) to {folder}")
 
     def _save_selected_att(self):
         if not self.current:
